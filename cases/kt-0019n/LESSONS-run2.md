@@ -1,0 +1,80 @@
+# LESSONS.md — Post-mortem on executing KT-0019.N-R2
+
+This is a post-mortem on *running the contract*, not on its scientific result (that's `debrief.md`). Six real incidents occurred during execution: two were implementation bugs that could have produced a false finding if not caught, one was a resource-budget miscalculation that would have wasted 30-50+ minutes, one was a genuine mathematical subtlety that looked like a bug, one was a straightforward crash, and one was a self-inflicted transcription error while writing up results. None of them changed the contract's methodology after the fact — all were caught and fixed *before* any affected result was treated as final — but each cost real time and, in two cases, could have produced a wrong finding if missed.
+
+## Incident 1: false M0(b) control deviation from insufficient box padding
+
+**What happened.** The first M0 pass used a small, fixed perpendicular padding (±6 cells) around the x-y axis segment for the admissible-longest-chain computation. At D=13, Family B (king-move) reported longest chain = 25, but the control predicts exactly 2d = 26 — a one-hop deviation that, per Section 5, is grounds for a HALT ("HALT if M0(a) or M0(b) deviates from its stated exact value").
+
+**Why it happened.** I had already validated (via a closed-form derivation) that for Family A, phi(q) = d(x,q) − d(q,y) is *provably independent of the coordinate perpendicular to the axis* when x and y share all but one coordinate — so a small perpendicular box is safe there. I implicitly carried that assumption over to Family B without re-deriving it. It's false for Family B: phi there depends on both coordinates (Chebyshev distance mixes axis and perpendicular displacement), so the maximal admissible zigzag chain can wander well outside a ±6 corridor. The box was silently truncating the true longest chain.
+
+**How it was caught.** The deviation was small (25 vs 26, not wildly off) and I did not accept it as a "real" HALT-worthy finding on sight. Before reporting a HALT — which is a big, hard-to-walk-back claim — I asked *why* this direction specifically would be the one to fail, given Family A had passed cleanly at every separation with the same code path. That question pointed straight at the untested assumption above.
+
+**Fix.** Applied the same padding-doubling convergence discipline Section 3 already mandates for N(x,y) to the longest-chain computation too, with initial padding scaled to D instead of a fixed constant. Rerun: all M0(a)/M0(b) controls exact, zero assertion failures.
+
+**Lesson.** A derived simplification that's valid for one substrate family is not automatically valid for a structurally different family, even inside the same function signature. When reusing a box-sizing or algorithmic shortcut across families, re-derive or re-test it per family rather than assuming it transfers — especially right before a hard-stop condition is evaluated.
+
+## Incident 2: 3D compute-cost scaling was much steeper than planned, discovered mid-run
+
+**What happened.** The original M1 plan mirrored the n=2 separation range (up to D=40) for Family B, n=3. Partway through a background run, D=27 (axis direction) took 369.8s — within the 10-minute/datapoint budget, but the empirical trend from D=18→27 (31.6s → 369.8s, an 11.7x jump for a 1.5x increase in D) made it near-certain that D=40 would take 30-50+ minutes, badly blowing the budget.
+
+**Why it happened.** Back-of-envelope cost reasoning assumed BFS cost scales roughly as (box side)^4 (volume × rounds-to-converge). The *actual* box padding needed for doubling-convergence grew faster than assumed (converged padding turned out to be ~4x D, not ~1-2x), so box side scaled faster with D than planned, and the true cost exponent was closer to D^6 empirically over the observed range. A single generic BFS microbenchmark (run before M1) did not by itself reveal this, because it measured raw BFS cost on a fixed box, not the *convergence-loop* cost as D grows and the box grows with it.
+
+**How it was caught.** I was watching the background run's log rather than treating "kicked off in the background" as "done." When D=27 came in at 6+ minutes with a clearly super-linear trend versus D=18, I stopped to extrapolate before letting D=40 run — and killed the process rather than let it run unmonitored for tens of minutes on a datapoint I already suspected I'd have to discard.
+
+**Fix.** Killed the in-progress run (losing the ~7 minutes already spent recomputing D=8-27, since the script only persisted results to disk after a config's *full* separation list completed — see Incident-adjacent note below). Ran short, targeted timing probes at specific D values for both axis and face-diagonal directions to empirically locate the real budget ceiling, then capped Family B n=3's axis/face-diagonal range at D≤27 (still 5 geometrically-spaced points, with an extra point inserted at D=22 rather than pushed higher) and documented the cap and its justification directly in the script and in the debrief's anomaly log.
+
+**Adjacent lesson on checkpointing.** The script only wrote results to disk after each *config* finished all five of its separations, not after each individual datapoint. That meant killing the run lost real, valid, already-computed results (D=8, 12, 18, 27 for the axis config) purely because the last datapoint in that config's list hadn't finished. Per-datapoint checkpointing (write-after-each-point, not write-after-each-config) would have made the kill-and-resume free instead of costing a ~7-minute redo. I did add config-level resume-skip logic afterward, but finer-grained checkpointing would have been better and should be the default for any sweep with per-point costs this variable.
+
+**Lesson.** Don't extrapolate a cost model from a single small benchmark and then commit a full sweep to it unattended. When a compute-cost trend is super-linear and uncertain, run one or two cheap, targeted probes at the *specific* upcoming values before committing further budget — and checkpoint at the finest grain the costs justify.
+
+## Incident 3: applied the Incident 2 lesson proactively to head off a much worse M4 blowup
+
+**What happened.** While designing M4 (ordering fraction), I had planned Family B n=3 separations up to D=20, reusing the same converged boxes from M1. But M4 requires ~100 *additional* BFS calls per datapoint (one per sampled interval vertex), not the 2 that M1 needs. At the box sizes implied by D=20 (per the cost data just learned in Incident 2, ~15-20s per BFS call), that would have meant 25-33 *minutes* for a single M4 datapoint — far worse than the M1 near-miss, and for a measurement that's explicitly "characterization, not a pass condition."
+
+**How it was caught.** This one wasn't caught by watching a running process — it was caught by applying Incident 2's cost model *before* running anything, specifically because Incident 2 had just made the nonlinearity visible. I recalculated the expected per-call BFS cost at the planned box size and multiplied by the sample count before ever starting the run.
+
+**Fix.** Capped Family B n=3's M4 separations at D≤12 (down from a planned D≤20), verified against measured per-datapoint costs from M1's convergence logs, and documented the reasoning inline in the script.
+
+**Lesson.** This is the positive case: a hurdle in one measurement (M1) directly improved planning for a related but distinct measurement (M4) that shares the same underlying cost driver (3D BFS on large boxes) but a different cost *multiplier* (1 extra BFS pair vs. ~100 extra single BFS calls). When a cost surprise appears once, audit every other planned step that shares its cost driver before running them, not just the one that surprised you.
+
+## Incident 4: a "bug-looking" result that was actually a real, provable lattice symmetry
+
+**What happened.** `C-n2-axis` (direction (1,0)) and `C-n2-facediag` (direction (1,1)) — supposedly two different directions in the triangular lattice — produced byte-identical N(x,y) values across all five separations. Identical floating-point fit results across independently-run configurations is normally a strong signal of a script-level bug (e.g., accidental variable aliasing across a loop).
+
+**Why it happened, and why it wasn't a bug.** It's a real graph automorphism. The specific integer-coordinate representation chosen for the triangular lattice (six neighbor offsets {(±1,0), (0,±1), (±1,±1)}) has the property that the linear map M(a,b) = (a, a−b) is unimodular, maps that six-offset set exactly onto itself, and sends (1,0) to (1,1). Since it's a graph automorphism, it preserves all BFS distances and therefore the entire cone-order construction, so the two "different" direction pairs are mathematically forced to produce identical intervals. This reflects the triangular lattice's genuine 6-fold bond symmetry — physically, there is no such thing as a distinguished "axis" versus "face-diagonal" among nearest-neighbor bonds on a triangular lattice; my error was assuming the direction-naming scheme from the square/king-move lattice (where axis and diagonal genuinely differ) would carry over unchanged.
+
+**How it was caught, and how it was distinguished from a real bug.** First ruled out a script-level bug empirically, by calling the box-construction function directly and in isolation for both directions outside the sweep script (same result — not a loop-variable aliasing artifact). Then looked for, found, and *verified* the automorphism two ways: (a) checked it maps the six-element offset set exactly onto itself (a finite, checkable fact), and (b) empirically confirmed it preserves BFS distance over 2000 random point pairs. Both checks passed before I trusted the "not a bug" conclusion.
+
+**Fix.** Kept the original (degenerate) result in the record rather than deleting it — it's a genuine, documented finding. Added a fourth, independently-verified-distinct direction ((2,1), graph-distance 2 from the origin, and provably unreachable from any primitive bond by an automorphism of this offset set) and substituted it into the isotropy analysis so that measurement has three genuinely independent directions instead of two identical ones and one distinct one.
+
+**Lesson.** An identical-looking result across two supposedly-independent configurations deserves the same suspicion as an anomalous one — but "suspicious" doesn't mean "assume bug and patch it away," it means "verify which one it is." The fix here required actual proof (an explicit automorphism, checked two independent ways), not just "huh, that's weird, let me pick different numbers." Silently swapping in a different direction *without* first confirming the degeneracy was real would have been indistinguishable, from the outside, from quietly discarding an inconvenient result — the verification step is what makes the fix legitimate rather than test-shopping.
+
+## Incident 5: sampling-branch crash on small intervals
+
+**What happened.** M4's exact-vs-sampled branch logic decided "exact" vs "sample 100 vertices" based on whether the *total possible pair count* (N·(N−1)/2) exceeded 3000. At Family C, D=8, the interval had only 81 vertices (3240 possible pairs — just over the 3000 threshold, so it routed to "sample 100"), but you cannot sample 100 distinct vertices from a population of 81. Crashed with a `ValueError`.
+
+**Why it happened.** The threshold check and the thing it needed to guard were two different quantities (pair count vs. population size) that only usually move together — an edge case where the interval was small in absolute vertex count but just over the pair-count threshold wasn't considered.
+
+**Fix.** One-line guard: also treat `population ≤ sample target` as the exact case, regardless of pair count.
+
+**Lesson.** Ordinary bug, ordinary fix — flagged here mainly because it's a reminder that "sample from a large population" code needs an explicit small-population guard even when the primary threshold check seems conservative; the two conditions aren't the same thing and can disagree at the margins.
+
+## Incident 6: wrote wrong runtime numbers into the debrief, caught before committing
+
+**What happened.** While drafting `debrief.md`'s Environment section, I initially wrote per-config M1 runtimes (191.6s and 221.3s for the two expensive Family B n=3 directions) that I recalled from an earlier background-log tail shown mid-session, rather than the true final totals (549.6s and 625.3s) from the saved results file.
+
+**Why it happened.** The earlier numbers I'd seen in conversation were from a *partial* run before it was killed and resumed (Incident 2); the actual final per-config totals summed across the full, resumed run were different and larger. Recalling a number from earlier in a long session, instead of re-deriving it from the authoritative source file at write time, is exactly how this kind of drift happens.
+
+**Fix.** Before finalizing the debrief, ran a small script to sum `runtime_s` directly from the saved JSON for every config, and cross-checked every other quantitative claim in the debrief the same way rather than trusting memory of earlier tool output.
+
+**Lesson.** Any number that goes into a final report should be pulled fresh from the source-of-record file at write time, never carried over from an earlier observation in the session — even a few messages earlier, even one you're confident you remember correctly. This is cheap to do (one script, a few seconds) and the alternative is silently wrong numbers in the one document meant to be authoritative.
+
+## Cross-cutting takeaways
+
+1. **Validate on small, checkable cases before scaling up — and actually use those checks.** Every real bug here (Incidents 1, 4, 5) was either caught by, or would have been caught earlier by, comparing against an independent reference (a slow brute-force BFS, a hand-derived closed form, a from-scratch isolated repro) rather than trusting the fast/vectorized path on faith. The contract's own M0 controls exist for this reason; the same discipline needs to extend past M0 into the implementation details of M1-M4 that M0 doesn't directly exercise.
+2. **Treat "looks anomalous" and "looks suspiciously clean" as the same category of event.** A control that fails by one unit (Incident 1) and two configs that match to floating-point precision (Incident 4) both demand the same response: stop, find an independent way to check which explanation is true, and only then act. Neither "assume it's a real finding" nor "assume it's a bug and quietly fix it" is safe without that check.
+3. **Empirical cost probes beat extrapolated cost models, and probes should be re-run per new cost driver.** The BFS-cost surprise in Incident 2 happened because a generic microbenchmark was extrapolated across a different regime (fixed-box BFS cost vs. convergence-loop cost as both D and required padding grow together). Incident 3 shows the payoff of *not* repeating that mistake: applying the freshly-learned cost model prospectively to the very next measurement avoided a much larger repeat of the same failure.
+4. **Checkpoint at the grain your costs justify.** Config-level checkpointing was cheap to build but too coarse once individual datapoints started taking minutes; it turned a plan change into a partial redo. Match checkpoint granularity to the most expensive unit of work, not the most convenient one to code.
+5. **Fixes made before seeing final results are legitimate; fixes made after are not, and the difference has to be provable, not just asserted.** Every fix in this run (padding, separation caps, the extra triangular-lattice direction, the sampling crash) was made and justified *before* the affected measurement's final pass/fail status was known — the debrief's anomaly log records that ordering explicitly so it can be checked, not just claimed. None of the actual PASS/FAIL numbers were touched after the fact.
+6. **Re-derive numbers from source at write time; don't transcribe from memory of earlier output.** Incident 6 is the cheapest-to-avoid, easiest-to-miss failure mode of the whole run.
