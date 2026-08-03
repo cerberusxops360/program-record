@@ -1,0 +1,17 @@
+PROGRAM-RECORD PROVENANCE MANIFEST
+Date: 2026-08-03
+Repository: https://github.com/cerberusxops360/program-record (public)
+Release: first release
+HEAD commit: 6cf074a3ede7433d4c52b4a096ba430674132775
+Statement: the commit hash above transitively fixes the entire repository
+content of the first release of the program record, including the research
+charter and its lock, the complete KT-0019.N test cycle (execution contract,
+scoring sheets filed in advance, both raw session debriefs, the run 1 scored
+result, the run 1 void ruling, the successor contract, the run 2 scored
+result, the ground-truth log, and the lessons record), the pre-release
+adversarial verification contract and its verbatim debrief, the publication
+rule, and the audit invitation. Every case document in that commit is
+byte-identical to the internal record from which it was copied. Anchoring
+this manifest anchors all of it.
+Companion repository (the mathematics): https://github.com/cerberusxops360/ball-lens
+Owner: Adam Bishop (adam@xops360.com, ORCID 0009-0000-4569-3726)
